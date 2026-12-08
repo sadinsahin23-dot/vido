@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video Karakalem</title>
+<style>
+  :root { --mavi: #2563eb; --gri: #6b7280; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: #f5f5f4; color: #1c1917; }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { margin: 0 0 4px; font-size: 2rem; }
+  .alt { margin: 0 0 20px; color: var(--gri); }
+  .kontroller { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center;
+                background: #fff; padding: 14px 16px; border-radius: 12px;
+                box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 12px; }
+  label { display: flex; align-items: center; gap: 6px; font-size: .95rem; }
+  button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 0; cursor: pointer;
+           background: var(--mavi); color: #fff; }
+  button:disabled { background: #cbd5e1; cursor: not-allowed; }
+  button.kayitta { background: #dc2626; }
+  select { font: inherit; padding: 4px 6px; }
+  #durum { min-height: 1.4em; color: var(--gri); margin: 4px 0 12px; }
+  .sahne { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; align-items: start; }
+  .sahne video, .sahne canvas { width: 100%; border-radius: 12px; background: #000; display: block; }
+  .sahne video { transform: scaleX(-1); }
+  .sahne canvas { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  #kayitlar { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+              gap: 12px; margin-top: 20px; }
+  #kayitlar div { background: #fff; padding: 8px; border-radius: 10px;
+                  box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  #kayitlar video { width: 100%; border-radius: 6px; }
+  #kayitlar a { display: block; margin-top: 6px; color: var(--mavi); text-decoration: none;
+                font-size: .9rem; word-break: break-all; }
+  @media (max-width: 760px) { .sahne { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Video Karakalem</h1>
+  <p class="alt">Kameranı aç, hareket et; hareketlerin çizgi animasyona dönüşsün. İstediğin anı kaydedip indir.</p>
+
+  <div class="kontroller">
+    <button id="baslat">Kamerayı aç</button>
+    <label>Mod
+      <select id="mod">
+        <option value="iskelet">İskelet (çöp adam)</option>
+        <option value="kontur">Kontur (karakalem)</option>
+      </select>
+    </label>
+    <label title="Kontur modunda sabit arka planı siler"><input type="checkbox" id="hareket"> Sadece hareket</label>
+    <label>Hareket izi <input type="range" id="iz" min="0" max="0.9" step="0.05" value="0"></label>
+    <label><input type="checkbox" id="koyu"> Koyu zemin</label>
+    <button id="kayit" disabled>● Kaydı başlat</button>
+  </div>
+  <p id="durum">Başlamak için “Kamerayı aç” düğmesine bas. (Kayıt için BOŞLUK tuşunu da kullanabilirsin.)</p>
+
+  <div class="sahne">
+    <video id="video" playsinline muted></video>
+    <canvas id="tuval" width="960" height="720"></canvas>
+  </div>
+
+  <div id="kayitlar"></div>
+</main>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), tuval = $("tuval"), ctx = tuval.getContext("2d");
+const durum = (m) => { $("durum").textContent = m; };
+
+// Kontur modu için küçük işleme tuvalleri
+const kaynak = document.createElement("canvas");
+const kctx = kaynak.getContext("2d", { willReadFrequently: true });
+const maske = document.createElement("canvas");
+const mctx = maske.getContext("2d");
+const ISLEME_GENISLIK = 480;
+
+let poz = null, pozYukleniyor = null, sonZaman = -1;
+let arkaPlan = null;
+let kaydedici = null, parcalar = [];
+
+// ---------------------------------------------------------------- Model
+async function pozHazirla() {
+  if (poz) return poz;
+  if (!pozYukleniyor) {
+    pozYukleniyor = (async () => {
+      durum("Vücut modeli yükleniyor…");
+      const vision = await FilesetResolver.forVisionTasks(WASM);
+      const ayar = (delegate) => ({
+        baseOptions: { modelAssetPath: MODEL, delegate },
+        runningMode: "VIDEO", numPoses: 1,
+      });
+      try { poz = await PoseLandmarker.createFromOptions(vision, ayar("GPU")); }
+      catch { poz = await PoseLandmarker.createFromOptions(vision, ayar("CPU")); }
+      durum("Hazır. Hareket et!");
+      return poz;
+    })().catch((e) => {
+      pozYukleniyor = null;
+      durum("Model yüklenemedi: " + e.message + " — Kontur modunu deneyebilirsin.");
+    });
+  }
+  return pozYukleniyor;
+}
+
+// ---------------------------------------------------------------- Kamera
+$("baslat").onclick = async () => {
+  try {
+    const akis = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 960 }, height: { ideal: 720 }, facingMode: "user" }, audio: false,
+    });
+    video.srcObject = akis;
+    await video.play();
+    tuval.width = video.videoWidth;
+    tuval.height = video.videoHeight;
+    kaynak.width = maske.width = ISLEME_GENISLIK;
+    kaynak.height = maske.height = Math.round(ISLEME_GENISLIK * video.videoHeight / video.videoWidth);
+    $("baslat").disabled = true;
+    $("kayit").disabled = false;
+    if ($("mod").value === "iskelet") pozHazirla(); else durum("Hazır. Hareket et!");
+    requestAnimationFrame(dongu);
+  } catch (e) {
+    durum("Kamera açılamadı: " + e.message + " (Tarayıcıya kamera izni verdiğinden emin ol.)");
+  }
+};
+$("mod").onchange = () => { if ($("mod").value === "iskelet" && video.srcObject) pozHazirla(); };
+
+// ---------------------------------------------------------------- Ana döngü
+function dongu() {
+  const W = tuval.width, H = tuval.height;
+  const koyu = $("koyu").checked;
+  const zemin = koyu ? "#000" : "#fff";
+  const renk = koyu ? "#fff" : "#141414";
+  const iz = +$("iz").value;
+
+  // İz açıksa önceki kareyi tamamen silme, soluklaştır
+  ctx.globalAlpha = iz > 0 ? 1 - iz : 1;
+  ctx.fillStyle = zemin;
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+
+  if ($("mod").value === "iskelet") iskeletCiz(W, H, renk);
+  else konturCiz(W, H, renk);
+
+  requestAnimationFrame(dongu);
+}
+
+// ---------------------------------------------------------------- İskelet
+function iskeletCiz(W, H, renk) {
+  if (!poz || video.readyState < 2) return;
+  let zaman = performance.now();
+  if (zaman <= sonZaman) zaman = sonZaman + 1;
+  sonZaman = zaman;
+  const sonuc = poz.detectForVideo(video, zaman);
+  const lm = sonuc.landmarks && sonuc.landmarks[0];
+  if (!lm) return;
+
+  const n = (i) => [(1 - lm[i].x) * W, lm[i].y * H];          // ayna görüntüsü
+  const gor = (i) => (lm[i].visibility ?? 1) > 0.5;
+
+  ctx.strokeStyle = renk;
+  ctx.lineWidth = Math.max(4, W / 150);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // Gövde, kollar, bacaklar (yüz noktaları 0-10 atlanır)
+  for (const { start: a, end: b } of PoseLandmarker.POSE_CONNECTIONS) {
+    if (a <= 10 || b <= 10 || !gor(a) || !gor(b)) continue;
+    const [x1, y1] = n(a), [x2, y2] = n(b);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  }
+
+  // Kafa ve boyun
+  if (gor(0) && gor(11) && gor(12)) {
+    const [bx, by] = n(0), [sx, sy] = n(11), [rx, ry] = n(12);
+    const ox = (sx + rx) / 2, oy = (sy + ry) / 2;
+    const r = Math.max(10, Math.hypot(sx - rx, sy - ry) * 0.3);
+    ctx.beginPath(); ctx.arc(bx, by, r, 0, Math.PI * 2); ctx.stroke();
+    const d = Math.hypot(ox - bx, oy - by);
+    if (d > r) {
+      ctx.beginPath();
+      ctx.moveTo(bx + (ox - bx) / d * r, by + (oy - by) / d * r);
+      ctx.lineTo(ox, oy);
+      ctx.stroke();
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Kontur
+function konturCiz(W, H, renk) {
+  if (video.readyState < 2) return;
+  const w = kaynak.width, h = kaynak.height;
+
+  kctx.save();
+  kctx.translate(w, 0); kctx.scale(-1, 1);                    // ayna görüntüsü
+  kctx.filter = "blur(1px)";
+  kctx.drawImage(video, 0, 0, w, h);
+  kctx.restore();
+
+  const px = kctx.getImageData(0, 0, w, h).data;
+  const gri = new Float32Array(w * h);
+  for (let i = 0, j = 0; j < gri.length; i += 4, j++)
+    gri[j] = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+
+  // Sadece hareket: yürüyen ortalama arka plan + genişletilmiş fark maskesi
+  let hareket = null;
+  if ($("hareket").checked) {
+    if (!arkaPlan || arkaPlan.length !== gri.length) arkaPlan = Float32Array.from(gri);
+    const ham = new Uint8Array(gri.length);
+    for (let j = 0; j < gri.length; j++) {
+      ham[j] = Math.abs(gri[j] - arkaPlan[j]) > 22 ? 1 : 0;
+      arkaPlan[j] = arkaPlan[j] * 0.97 + gri[j] * 0.03;
+    }
+    hareket = genislet(ham, w, h, 6);
+  } else {
+    arkaPlan = null;
+  }
+
+  // Sobel kenar algılama
+  const [cr, cg, cb] = renk === "#fff" ? [255, 255, 255] : [20, 20, 20];
+  const cikti = mctx.createImageData(w, h);
+  const o = cikti.data;
+  const ESIK = 90;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const k = y * w + x;
+      if (hareket && !hareket[k]) continue;
+      const gx = -gri[k - w - 1] - 2 * gri[k - 1] - gri[k + w - 1]
+                 + gri[k - w + 1] + 2 * gri[k + 1] + gri[k + w + 1];
+      const gy = -gri[k - w - 1] - 2 * gri[k - w] - gri[k - w + 1]
+                 + gri[k + w - 1] + 2 * gri[k + w] + gri[k + w + 1];
+      if (gx * gx + gy * gy > ESIK * ESIK) {
+        const p = k * 4;
+        o[p] = cr; o[p + 1] = cg; o[p + 2] = cb; o[p + 3] = 255;
+      }
+    }
+  }
+  mctx.putImageData(cikti, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(maske, 0, 0, W, H);
+}
+
+// İkili maskeyi kutu şeklinde genişletir (yatay + dikey geçiş)
+function genislet(m, w, h, r) {
+  const ara = new Uint8Array(m.length), son = new Uint8Array(m.length);
+  for (let y = 0; y < h; y++) {
+    let say = 0;
+    for (let x = -r; x < w; x++) {
+      if (x + r < w && m[y * w + x + r]) say++;
+      if (x - r - 1 >= 0 && m[y * w + x - r - 1]) say--;
+      if (x >= 0) ara[y * w + x] = say > 0 ? 1 : 0;
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let say = 0;
+    for (let y = -r; y < h; y++) {
+      if (y + r < h && ara[(y + r) * w + x]) say++;
+      if (y - r - 1 >= 0 && ara[(y - r - 1) * w + x]) say--;
+      if (y >= 0) son[y * w + x] = say > 0 ? 1 : 0;
+    }
+  }
+  return son;
+}
+
+// ---------------------------------------------------------------- Kayıt
+function kayitDegistir() {
+  if ($("kayit").disabled) return;
+  if (kaydedici && kaydedici.state === "recording") { kaydedici.stop(); return; }
+
+  const tur = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm"]
+    .find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+  parcalar = [];
+  kaydedici = new MediaRecorder(tuval.captureStream(30), tur ? { mimeType: tur } : {});
+  kaydedici.ondataavailable = (e) => { if (e.data.size) parcalar.push(e.data); };
+  kaydedici.onstop = () => {
+    const blob = new Blob(parcalar, { type: kaydedici.mimeType || "video/webm" });
+    const uzanti = blob.type.includes("mp4") ? "mp4" : "webm";
+    const ad = "cizgi_" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + "." + uzanti;
+    const url = URL.createObjectURL(blob);
+
+    const kutu = document.createElement("div");
+    const v = document.createElement("video");
+    v.src = url; v.controls = true; v.loop = true; v.muted = true; v.playsInline = true;
+    const a = document.createElement("a");
+    a.href = url; a.download = ad; a.textContent = "⬇ " + ad + " indir";
+    kutu.append(v, a);
+    $("kayitlar").prepend(kutu);
+
+    $("kayit").textContent = "● Kaydı başlat";
+    $("kayit").classList.remove("kayitta");
+    durum("Kayıt hazır, aşağıdan indirebilirsin.");
+  };
+  kaydedici.start();
+  $("kayit").textContent = "■ Kaydı durdur";
+  $("kayit").classList.add("kayitta");
+  durum("Kaydediliyor…");
+}
+$("kayit").onclick = kayitDegistir;
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && e.target.tagName !== "INPUT" && e.target.tagName !== "SELECT") {
+    e.preventDefault();
+    kayitDegistir();
+  }
+});
+</script>
+</body>
+</html>
